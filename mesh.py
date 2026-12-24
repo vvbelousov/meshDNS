@@ -1,4 +1,5 @@
 import socket, logging
+import routing
 import os, time, sqlite3, threading, secrets, hmac, socketserver, struct
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.request import Request, urlopen
@@ -13,6 +14,11 @@ port = int(env("DNS_PORT", "53056"))
 peer_port = int(env("PEER_PORT", "53054"))
 peers = env("PEERS", "").replace(",", " ").split()
 upstream = env("DOH", "https://cloudflare-dns.com/dns-query")
+mode = env("CACHE_MODE", "full")
+fanout = int(env("FANOUT", "2"))
+if mode not in ("full", "selective") or not 1 <= fanout <= 8:
+    raise SystemExit("Expected CACHE_MODE=full|selective and FANOUT=1..8")
+summaries = {}
 stale = int(env("STALE_SECONDS", "0"))
 db = sqlite3.connect(env("DB", "/data/cache.db"), check_same_thread=False)
 lock = threading.Lock()
@@ -173,47 +179,61 @@ def resolve(q, remote=False, refreshing=False):
     source = "cache"
     if not r:
         # Never forward a peer request to another peer, or export stale data.
-        sources = ([] if remote or refreshing else neighbors()) + (
-            [] if upstream == "off" else ["doh"]
-        )
+        local = ["doh"] if upstream != "off" else []
+        if remote or refreshing:
+            waves = [local]
+        elif mode == "full":
+            waves = [neighbors() + local]
+        else:
+            with guard:
+                inventory = summaries.copy()
+            waves = routing.plan(key, neighbors(), inventory, fanout, bool(local))
         clean = DNSRecord(q=q.q)
         clean.header.rd = 1
         clean.header.cd = 1
         clean.add_ar(EDNS0(flags="do", udp_len=4096))
         wire = bytes(clean.pack())
         started = int(time.time())
-        jobs = {pool.submit(fetch, s, wire): s for s in sources}
         negative = None
-        for job in as_completed(jobs):
-            try:
-                ans = DNSRecord.parse(job.result())
-                if (
-                    not ans.header.qr
-                    or ans.header.tc
-                    or ans.questions != clean.questions
-                    or ans.header.id != clean.header.id
-                ):
-                    continue
-                ans.ar = []
-
-                ans.header.ad = ans.header.aa = 0
-                ans.header.ra = 1
-                if ans.header.rcode == RCODE.NXDOMAIN or (
-                    not ans.header.rcode and not ans.rr
-                ):
-                    negative = ans
-                elif not ans.header.rcode:
-                    # Repack only supported records.
-                    if any(QTYPE.get(rr.rtype) not in types for rr in ans.rr):
+        for wave, sources in enumerate(waves):
+            if not sources:
+                continue
+            if wave:
+                inc("fallback_total")
+            inc("peer_requests_total", sum(h != "doh" for h in sources))
+            jobs = {pool.submit(fetch, s, wire): s for s in sources}
+            for job in as_completed(jobs):
+                try:
+                    ans = DNSRecord.parse(job.result())
+                    if (
+                        not ans.header.qr
+                        or ans.header.tc
+                        or ans.questions != clean.questions
+                        or ans.header.id != clean.header.id
+                    ):
                         continue
-                    ans.auth = []
-                    save(key, ans, started)
-                    r, source = ans, jobs[job]
-                    break
-            except Exception as exc:
-                print("fetch", jobs[job], str(exc), flush=True)
-        for job in jobs:
-            job.cancel()
+                    ans.ar = []
+
+                    ans.header.ad = ans.header.aa = 0
+                    ans.header.ra = 1
+                    if ans.header.rcode == RCODE.NXDOMAIN or (
+                        not ans.header.rcode and not ans.rr
+                    ):
+                        negative = ans
+                    elif not ans.header.rcode:
+                        # Repack only supported records.
+                        if any(QTYPE.get(rr.rtype) not in types for rr in ans.rr):
+                            continue
+                        ans.auth = []
+                        save(key, ans, started)
+                        r, source = ans, jobs[job]
+                        break
+                except Exception as exc:
+                    print("fetch", jobs[job], str(exc), flush=True)
+            for job in jobs:
+                job.cancel()
+            if r or negative is not None:
+                break
         if not r and negative:
             r, source = negative, "negative"
         if not r and not remote and not refreshing and stale:
@@ -235,7 +255,9 @@ class Peer(socketserver.StreamRequestHandler):
         try:
             data = unseal(receive(self.rfile), b"Q3")
             payload = data[32:]
-            if payload == PEX:
+            if payload == routing.INVENTORY:
+                wire = inventory_packet()
+            elif payload == PEX:
                 with guard:
                     reachable = {h for h, v in state.items() if v.get("ok")}
                 wire = json.dumps(
@@ -304,7 +326,7 @@ nets = [
 allowed_ports = {int(x) for x in env("PEX_PORTS", str(peer_port)).split(",")}
 stats = Counter(
     dict.fromkeys(
-        "queries_total hits_total failures_total imported_total sync_errors_total prefetch_total prefetch_errors_total".split(),
+        "queries_total hits_total failures_total imported_total sync_errors_total prefetch_total prefetch_errors_total inventory_bytes_total fallback_total peer_requests_total".split(),
         0,
     )
 )
@@ -398,7 +420,8 @@ class Admin(BaseHTTPRequestHandler):
             ]
         with lock:
             counts["fresh_records"] = db.execute(
-                "SELECT count(*) FROM records WHERE expires>?", (int(time.time()),)
+                "SELECT count(*) FROM records WHERE expires>? AND k LIKE 'v3:%'",
+                (int(time.time()),),
             ).fetchone()[0]
         counts["peers"] = len(hosts)
         if self.path == "/metrics":
@@ -409,7 +432,13 @@ class Admin(BaseHTTPRequestHandler):
             body = json.dumps(
                 details
                 if self.path.endswith("peers")
-                else dict(version="0.3.0", metrics=counts, peers=details)
+                else dict(
+                    version="0.4.0",
+                    cache_mode=mode,
+                    fanout=fanout,
+                    metrics=counts,
+                    peers=details,
+                )
             ).encode()
         else:
             return self.send_error(404)
@@ -519,6 +548,44 @@ def import_page(data):
     return changed
 
 
+inventory_lock = threading.Lock()
+cached_packet = None
+
+
+def inventory_packet():
+    global cached_packet
+    with inventory_lock:
+        now = time.monotonic()
+        if cached_packet and now - cached_packet[0] < 1:
+            return cached_packet[1]
+        with lock:
+            rows = db.execute(
+                "SELECT k FROM records WHERE expires>? AND k LIKE 'v3:%' ORDER BY seq DESC LIMIT ?",
+                (int(time.time()), routing.MAX_KEYS),
+            ).fetchall()
+        packet = routing.build([k for k, in rows], upstream != "off")
+        cached_packet = (now, packet)
+        return packet
+
+
+def pull_summary(host):
+    data = fetch(host, routing.INVENTORY)
+    info = routing.decode(data)
+    inc("inventory_bytes_total", len(data))
+    with guard:
+        summaries[host] = info
+        state[host] = dict(
+            last_success=int(time.time()),
+            ok=True,
+            syncing=False,
+            keys=info[1],
+            has_upstream=info[0],
+            bytes=len(data),
+        )
+    if nets:
+        exchange(host)
+
+
 def synchronize():
     initialized = set()
     cursors = {}
@@ -531,12 +598,16 @@ def synchronize():
             for h in list(state):
                 if h not in targets:
                     del state[h]
+                    summaries.pop(h, None)
         pending = targets
         for _ in range(512):
             again = []
             for host in pending:
                 cursor = cursors.get(host, bytes(24))
                 try:
+                    if mode == "selective":
+                        pull_summary(host)
+                        continue
                     page = fetch(host, SYNC + cursor)
                     if len(page) < 24:
                         raise ValueError("short page")
@@ -560,6 +631,7 @@ def synchronize():
                 except Exception as exc:
                     inc("sync_errors_total")
                     with guard:
+                        summaries.pop(host, None)
                         state.setdefault(host, {}).update(ok=False, syncing=False)
                     log.warning("sync %s: %s", host, exc)
             if not again:

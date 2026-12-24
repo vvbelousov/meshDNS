@@ -17,6 +17,7 @@ jobs:
         run: |
           export MESH_KEY=$(openssl rand -hex 32)
           docker compose build dns
+          docker run --rm mesh-dns:local python test_routing.py
           docker run --rm mesh-dns:local python smoke.py
           docker run --rm mesh-dns:local python validate.py
           docker compose up -d --pull never

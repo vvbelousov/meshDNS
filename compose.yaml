@@ -8,6 +8,8 @@ services:
       MESH_KEY: ${MESH_KEY:?Set MESH_KEY in .env}
       PEER_BIND: ${PEER_BIND:-127.0.0.1}
       PEERS: ${PEERS:-}
+      CACHE_MODE: ${CACHE_MODE:-full}
+      FANOUT: ${FANOUT:-2}
       PEER_CIDRS: ${PEER_CIDRS:-}
       PREFETCH_HITS: ${PREFETCH_HITS:-3}
       DISCOVERY_ADDR: ${DISCOVERY_ADDR:-}

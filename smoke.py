@@ -24,18 +24,20 @@ class Mock(BaseHTTPRequestHandler):
         self.wfile.write(r.pack())
 
 
-def start(n, peers="", key="a" * 32, lan=False):
+def start(n, peers="", key="a" * 32, lan=False, mode="full"):
     p = subprocess.Popen(
         [sys.executable, "mesh.py"],
         env=dict(
             os.environ,
+            CACHE_MODE=mode,
+            FANOUT="1",
             API_PORT=str(57000 + n),
             PEER_CIDRS="127.0.0.0/8",
             PEX_PORTS="55001,55002,55005",
             PREFETCH_HITS="3",
             MESH_KEY=key,
             PEER_BIND="127.0.0.1",
-            SYNC_SECONDS="1",
+            SYNC_SECONDS="60" if n == 7 else "1",
             DISCOVERY_PORT="55080",
             DISCOVERY_ADDR="127.255.255.255" if lan else "",
             PEERS=peers,
@@ -127,6 +129,37 @@ with tempfile.TemporaryDirectory() as tmp:
             b"meshdns_prefetch_total 1"
             in urlopen("http://127.0.0.1:57001/metrics").read()
         )
+        # A fresh selective node learns only the inventory, then fetches
+        # one key, then falls back to the gateway after the cache peer dies.
+        for p in procs:
+            p.terminate()
+            p.wait()
+        os.unlink(tmp + "/1")  # Only node 5 should advertise delta.test.
+        a = start(1, mode="selective")
+        b = start(5, mode="selective")
+        query(1, name="only-a.test")
+        c = start(7, "127.0.0.1:55005,127.0.0.1:55001", mode="selective")
+
+        def status():
+            return json.load(urlopen("http://127.0.0.1:57007/v1/status"))
+
+        for _ in range(30):
+            info = status()
+            if len(info["peers"]) == 2 and all(h.get("ok") for h in info["peers"]):
+                break
+            time.sleep(0.1)
+        else:
+            raise AssertionError(info)
+        assert not snapshot(7)
+        query(7, name="only-a.test")
+        assert len(snapshot(7)) == 1 and status()["metrics"]["peer_requests_total"] == 1
+        b.terminate()
+        b.wait()
+        query(7, name="delta.test")
+        assert status()["metrics"]["fallback_total"] == 1
+        a.terminate()
+        a.wait()
+        query(7, name="only-a.test")
         print("PASS")
     finally:
         for p in procs:
