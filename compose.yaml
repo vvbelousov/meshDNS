@@ -5,10 +5,9 @@ services:
     network_mode: host
     restart: unless-stopped
     environment:
-      MESH_KEY: ${MESH_KEY:?Set MESH_KEY in .env}
       PEER_BIND: ${PEER_BIND:-127.0.0.1}
       PEERS: ${PEERS:-}
-      CACHE_MODE: ${CACHE_MODE:-full}
+      CACHE_MODE: ${CACHE_MODE:-selective}
       FANOUT: ${FANOUT:-2}
       PEER_CIDRS: ${PEER_CIDRS:-}
       PREFETCH_HITS: ${PREFETCH_HITS:-3}
@@ -18,8 +17,9 @@ services:
       STALE_SECONDS: ${STALE_SECONDS:-0}
     volumes:
       - cache:/data
+      - ./trust:/trust:ro
     cap_drop: [ALL]
-    pids_limit: 128
+    pids_limit: 192
   validator:
     pull_policy: never
     image: mesh-dns:local
@@ -28,3 +28,5 @@ services:
     command: ["/usr/sbin/unbound", "-d", "-c", "/app/unbound.conf"]
     cap_drop: [ALL]
     restart: unless-stopped
+volumes:
+  cache:

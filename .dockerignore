@@ -1,1 +1,10 @@
+.git
 .env*
+trust
+*.key
+*.crt
+*.pem
+*.db*
+*.whl
+.venv
+__pycache__

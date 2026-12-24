@@ -3,3 +3,7 @@
 __pycache__/
 *.db*
 .venv/
+trust/
+*.key
+*.crt
+*.pem

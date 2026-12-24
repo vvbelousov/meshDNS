@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>meshDNS · Node</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#e5eee9;background:#10181b;font:15px system-ui,sans-serif}
+main{width:min(1120px,93%);margin:auto}header,section{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+header{height:92px;border-bottom:1px solid #354449}strong{font-size:23px;letter-spacing:-1px}
+aside{margin-left:auto}h1{font-size:clamp(30px,5vw,46px);margin:38px 0 8px;letter-spacing:-1.6px}
+small,p,th,footer{font-size:13px;font-weight:450;color:#9eb3bd}code,td,b{font-family:ui-monospace,monospace}
+section{margin:32px 0}article,.box{background:#182427;border:1px solid #314448;border-radius:14px}
+article{flex:1;min-width:145px;padding:20px}b{display:block;font-size:30px;margin-top:12px}
+a,.up,em{color:#66eac6}em{font-style:normal}.down{color:#ffb079}.box{overflow:auto}
+table{width:100%;border-collapse:collapse;white-space:nowrap;text-align:left}td,th{padding:16px;border-bottom:1px solid #314448}
+footer{line-height:2;overflow-wrap:anywhere;margin:26px 0}svg{width:34px}h2{font-size:18px}
+</style>
+<main>
+<header><svg viewBox="0 0 40 40" fill="#66eac6"><path d="M7 29L20 6 34 29H7L19 21 20 6M19 21L34 29" stroke="#66eac6" stroke-width="2" fill="none"/><circle cx="7" cy="29" r="5"/><circle cx="20" cy="6" r="5"/><circle cx="34" cy="29" r="5"/></svg><strong>mesh<em>DNS</em></strong><small id="version"></small><aside id="live" role="status">Connecting…</aside></header>
+<h1>Node overview</h1><p id="mode">Waiting for the local backend</p>
+<section><article><small>Active peers</small><b id="active">—</b></article><article><small>Fresh records</small><b id="fresh">—</b></article><article><small>Backend hit rate</small><b id="ratio">—</b></article><article><small>Failed lookups</small><b id="errors">—</b></article></section>
+<h2>Peer connections</h2><div class="box"><table><thead><tr><th>Endpoint</th><th>Certificate</th><th>Sync</th><th>Last success</th><th>Failures</th><th>Retry</th></tr></thead><tbody id="rows"></tbody></table></div>
+<footer>Local certificate SHA-256<br><code id="finger"></code><br><span id="expiry"></span><br><a href="/metrics">Prometheus</a> · <a href="/v1/status">JSON</a></footer>
+</main>
+<script>
+const el=id=>document.getElementById(id),put=(id,v)=>{el(id).textContent=v}
+async function poll(){
+try{
+const response=await fetch('/v1/status',{cache:'no-store',signal:AbortSignal.timeout(3500)})
+if(!response.ok)throw Error()
+const s=await response.json(),m=s.metrics
+put('version','v'+s.version);put('active',s.peers.filter(p=>p.ok).length+' / '+s.peers.length)
+put('mode',s.cache_mode.toUpperCase()+'   ·   '+s.trusted+' trusted certificates   ·   '+m.queries_total+' backend queries')
+put('fresh',m.fresh_records.toLocaleString());put('errors',m.failures_total)
+put('ratio',m.queries_total?(100*m.hits_total/m.queries_total).toFixed(1)+'%':'—')
+put('finger',s.node_id);put('expiry','Expires '+new Date(s.certificate_expires).toLocaleDateString())
+const rows=el('rows');rows.replaceChildren()
+for(const p of s.peers){
+const row=rows.insertRow()
+for(const v of [p.address,p.id.slice(0,12),p.syncing?'Syncing':p.ok?'Ready':p.ok===false?'Unavailable':'Waiting',p.last_success?new Date(p.last_success*1000).toLocaleString():'—',p.failures,p.retry_seconds+'s'])row.insertCell().textContent=v
+row.cells[2].className=p.ok?'up':'down'
+}
+if(!s.peers.length){const cell=rows.insertRow().insertCell();cell.colSpan=6;cell.textContent='No peers yet. Check your trust directory and PEERS setting.'}
+put('live','●  Updated '+new Date().toLocaleTimeString());el('live').className='up'
+}catch{put('live','●  Offline · values may be stale');el('live').className='down'}
+setTimeout(poll,5000)}
+poll()
+</script></html>

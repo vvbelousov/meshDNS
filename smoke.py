@@ -1,4 +1,5 @@
-import json
+import json, identity, shutil
+from pathlib import Path
 from urllib.request import urlopen
 import sqlite3, os, subprocess, sys, tempfile, time, threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -24,7 +25,7 @@ class Mock(BaseHTTPRequestHandler):
         self.wfile.write(r.pack())
 
 
-def start(n, peers="", key="a" * 32, lan=False, mode="full"):
+def start(n, peers="", lan=False, mode="full"):
     p = subprocess.Popen(
         [sys.executable, "mesh.py"],
         env=dict(
@@ -35,7 +36,8 @@ def start(n, peers="", key="a" * 32, lan=False, mode="full"):
             PEER_CIDRS="127.0.0.0/8",
             PEX_PORTS="55001,55002,55005",
             PREFETCH_HITS="3",
-            MESH_KEY=key,
+            IDENTITY_DIR=f"{tmp}/node{n}",
+            TRUST_DIR=f"{tmp}/trust{n}",
             PEER_BIND="127.0.0.1",
             SYNC_SECONDS="60" if n == 7 else "1",
             DISCOVERY_PORT="55080",
@@ -48,8 +50,15 @@ def start(n, peers="", key="a" * 32, lan=False, mode="full"):
         ),
     )
     procs.append(p)
-    time.sleep(0.35)
-    assert p.poll() is None
+    for _ in range(60):
+        assert p.poll() is None
+        try:
+            with urlopen(f"http://127.0.0.1:{57000+n}/healthz", timeout=1):
+                break
+        except OSError:
+            time.sleep(0.05)
+    else:
+        raise AssertionError("node startup timed out")
     return p
 
 
@@ -77,6 +86,16 @@ def wait_for(n, expected):
 
 
 with tempfile.TemporaryDirectory() as tmp:
+    for i in range(1, 8):
+        directory = Path(tmp) / f"trust{i}"
+        directory.mkdir()
+        identity.issue(f"{tmp}/node{i}")
+    for i in range(1, 8):
+        for j in range(1, 8):
+            if j != i and j != 3:
+                shutil.copyfile(
+                    f"{tmp}/node{j}/node.crt", f"{tmp}/trust{i}/127.0.0.1_{55000+j}.crt"
+                )
     procs = []
     http = HTTPServer(("127.0.0.1", 56000), Mock)
     threading.Thread(target=http.serve_forever, daemon=True).start()
@@ -84,7 +103,8 @@ with tempfile.TemporaryDirectory() as tmp:
         a = start(1)
         b = start(2, "127.0.0.1:55001")
         query(2)
-        start(3, "127.0.0.1:55002", "b" * 32)
+        time.sleep(0.2)
+        start(3, "127.0.0.1:55002")
         query(3, ok=False)
         a.terminate()
         a.wait()
@@ -118,9 +138,9 @@ with tempfile.TemporaryDirectory() as tmp:
             raise AssertionError(details)
         for _ in range(3):
             query(1, name="hot.test")
-        old = snapshot(1)["v3:hot.test./1"]
+        old = snapshot(1)["v1tls:hot.test./1"]
         for _ in range(40):
-            if snapshot(1)["v3:hot.test./1"] > old:
+            if snapshot(1)["v1tls:hot.test./1"] > old:
                 break
             time.sleep(0.2)
         else:

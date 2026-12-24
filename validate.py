@@ -1,5 +1,6 @@
 """Offline DNSSEC integration test using a temporary local trust anchor."""
 
+import statistics
 import tempfile, subprocess, sys, os, time, threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -48,7 +49,8 @@ with tempfile.TemporaryDirectory() as d:
     )
     env = dict(
         os.environ,
-        MESH_KEY="a" * 64,
+        IDENTITY_DIR=d + "/node",
+        TRUST_DIR=d + "/trust",
         DOH=f"http://127.0.0.1:{http.server_port}/",
         DB=d + "/db",
         PEERS="",
@@ -59,6 +61,39 @@ with tempfile.TemporaryDirectory() as d:
         PEER_BIND="127.0.0.1",
     )
     procs = []
+    redis = os.getenv("REDIS_BIN")
+    if redis:
+        conf.write_text(
+            conf.read_text()
+            + "\n"
+            + Path("cachedb.conf")
+            .read_text()
+            .split("\n", 1)[1]
+            .replace("/data/redis.sock", d + "/redis.sock")
+        )
+        options = ["--port", "0", "--unixsocket", d + "/redis.sock"]
+        if os.getenv("REDIS_TEST_TCP"):
+            conf.write_text(
+                conf.read_text().replace(
+                    'redis-server-path: "' + d + '/redis.sock"',
+                    "redis-server-host: 127.0.0.1\n    redis-server-port: 58579",
+                )
+            )
+            options = ["--bind", "127.0.0.1", "--port", "58579"]
+        procs.append(
+            subprocess.Popen(
+                [
+                    redis,
+                    *options,
+                    "--dir",
+                    d,
+                    "--save",
+                    "",
+                ]
+            )
+        )
+        time.sleep(0.4)
+    backend = len(procs)
     try:
         procs.append(subprocess.Popen([sys.executable, "mesh.py"], env=env))
         procs.append(
@@ -72,6 +107,28 @@ with tempfile.TemporaryDirectory() as d:
             r = dns.query.udp(q, "127.0.0.1", port=58053, timeout=6)
             assert r.rcode() == code and (code or r.flags & dns.flags.AD), r
             print(label, r.rcode(), dns.flags.to_text(r.flags))
+        timings = []
+        for _ in range(100):
+            q = dns.message.make_query("good.fixture.org.", "A", want_dnssec=True)
+            t = time.perf_counter()
+            r = dns.query.udp(q, "127.0.0.1", port=58053, timeout=2)
+            timings.append((time.perf_counter() - t) * 1000)
+            assert r.flags & dns.flags.AD
+        print(
+            "warm p50/p95 ms",
+            round(statistics.median(timings), 3),
+            round(sorted(timings)[94], 3),
+        )
+        if redis:
+            # Drop both in-memory caches and the only upstream.
+            for p in procs[backend:]:
+                p.terminate()
+                p.wait()
+            procs.append(subprocess.Popen(procs[-1].args))
+            time.sleep(0.6)
+            r = dns.query.udp(q, "127.0.0.1", port=58053, timeout=6)
+            assert r.flags & dns.flags.AD and r.answer, r
+            print("Redis restart offline PASS")
     finally:
         for p in procs:
             p.terminate()

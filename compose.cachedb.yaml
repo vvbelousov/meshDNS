@@ -1,0 +1,22 @@
+services:
+  validator:
+    depends_on:
+      redis:
+        condition: service_healthy
+    command: ["/usr/sbin/unbound", "-d", "-c", "/app/cachedb.conf"]
+    volumes:
+      - redis:/data:ro
+  redis:
+    image: redis:8-alpine
+    network_mode: none
+    command: ["redis-server", "--port", "0", "--unixsocket", "/data/redis.sock", "--unixsocketperm", "777", "--maxmemory", "64mb", "--maxmemory-policy", "allkeys-lru", "--save", "", "--appendonly", "no"]
+    volumes:
+      - redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-s", "/data/redis.sock", "ping"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+    restart: unless-stopped
+volumes:
+  redis:
