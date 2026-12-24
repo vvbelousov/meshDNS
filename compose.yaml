@@ -1,0 +1,17 @@
+services:
+  dns:
+    build: .
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      MESH_KEY: ${MESH_KEY:?Set MESH_KEY in .env}
+      PEER_BIND: ${PEER_BIND:-127.0.0.1}
+      PEERS: ${PEERS:-}
+      DISCOVERY_ADDR: ${DISCOVERY_ADDR:-}
+      SYNC_SECONDS: ${SYNC_SECONDS:-30}
+      DOH: ${DOH:-https://cloudflare-dns.com/dns-query}
+      STALE_SECONDS: ${STALE_SECONDS:-0}
+    volumes:
+      - cache:/data
+    cap_drop: [ALL]
+    pids_limit: 128
