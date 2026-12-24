@@ -1,5 +1,6 @@
 services:
   dns:
+    image: mesh-dns:local
     build: .
     network_mode: host
     restart: unless-stopped
@@ -7,6 +8,8 @@ services:
       MESH_KEY: ${MESH_KEY:?Set MESH_KEY in .env}
       PEER_BIND: ${PEER_BIND:-127.0.0.1}
       PEERS: ${PEERS:-}
+      PEER_CIDRS: ${PEER_CIDRS:-}
+      PREFETCH_HITS: ${PREFETCH_HITS:-3}
       DISCOVERY_ADDR: ${DISCOVERY_ADDR:-}
       SYNC_SECONDS: ${SYNC_SECONDS:-30}
       DOH: ${DOH:-https://cloudflare-dns.com/dns-query}
@@ -15,3 +18,11 @@ services:
       - cache:/data
     cap_drop: [ALL]
     pids_limit: 128
+  validator:
+    pull_policy: never
+    image: mesh-dns:local
+    depends_on: [dns]
+    network_mode: host
+    command: ["/usr/sbin/unbound", "-d", "-c", "/app/unbound.conf"]
+    cap_drop: [ALL]
+    restart: unless-stopped

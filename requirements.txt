@@ -1,1 +1,3 @@
-dnslib==0.9.26 --hash=sha256:e68719e633d761747c7e91bd241019ef5a2b61a63f56025939e144c841a70e0d
+dnslib==0.9.26
+cryptography==50.0.0
+dnspython==2.9.2

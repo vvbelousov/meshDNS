@@ -1,0 +1,61 @@
+name: meshDNS
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and verify
+        run: |
+          export MESH_KEY=$(openssl rand -hex 32)
+          docker compose build dns
+          docker run --rm mesh-dns:local python smoke.py
+          docker run --rm mesh-dns:local python validate.py
+          docker compose up -d --pull never
+          sleep 3
+          curl -fsS http://127.0.0.1:53057/metrics
+          docker compose exec -T validator python -c "from dnslib import DNSRecord; assert DNSRecord.parse(DNSRecord.question('localhost').send('127.0.0.1',53053,timeout=3)).rr"
+      - name: Logs
+        if: failure()
+        run: MESH_KEY=test docker compose logs
+      - name: Save tested image
+        if: github.event_name == 'push'
+        run: docker save mesh-dns:local | gzip > /tmp/mesh.tar.gz
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: image
+          path: /tmp/mesh.tar.gz
+          retention-days: 1
+  publish:
+    needs: test
+    if: github.event_name == 'push'
+    permissions:
+      packages: write
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: image
+      - name: Publish tested image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker load -i mesh.tar.gz
+          image=ghcr.io/${GITHUB_REPOSITORY,,}
+          tag=latest
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then tag="$GITHUB_REF_NAME"; fi
+          for label in "sha-$GITHUB_SHA" "$tag"; do
+            docker tag mesh-dns:local "$image:$label"
+            docker push "$image:$label"
+          done

@@ -1,3 +1,5 @@
+import json
+from urllib.request import urlopen
 import sqlite3, os, subprocess, sys, tempfile, time, threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from dnslib import DNSRecord, RR, A
@@ -10,7 +12,13 @@ class Mock(BaseHTTPRequestHandler):
     def do_POST(self):
         q = DNSRecord.parse(self.rfile.read(int(self.headers["Content-Length"])))
         r = q.reply()
-        r.add_answer(RR(q.q.qname, rdata=A("192.0.2.7"), ttl=60))
+        r.add_answer(
+            RR(
+                q.q.qname,
+                rdata=A("192.0.2.7"),
+                ttl=7 if str(q.q.qname) == "hot.test." else 60,
+            )
+        )
         self.send_response(200)
         self.end_headers()
         self.wfile.write(r.pack())
@@ -21,6 +29,10 @@ def start(n, peers="", key="a" * 32, lan=False):
         [sys.executable, "mesh.py"],
         env=dict(
             os.environ,
+            API_PORT=str(57000 + n),
+            PEER_CIDRS="127.0.0.0/8",
+            PEX_PORTS="55001,55002,55005",
+            PREFETCH_HITS="3",
             MESH_KEY=key,
             PEER_BIND="127.0.0.1",
             SYNC_SECONDS="1",
@@ -93,6 +105,28 @@ with tempfile.TemporaryDirectory() as tmp:
         a.terminate()
         a.wait()
         query(5, name="delta.test")
+        a = start(1, "127.0.0.1:55005")
+        c = start(6, "127.0.0.1:55001")
+        for _ in range(30):
+            details = json.load(urlopen("http://127.0.0.1:57006/v1/peers"))
+            if any(d["address"] == "127.0.0.1:55005" and d.get("ok") for d in details):
+                break
+            time.sleep(0.2)
+        else:
+            raise AssertionError(details)
+        for _ in range(3):
+            query(1, name="hot.test")
+        old = snapshot(1)["v3:hot.test./1"]
+        for _ in range(40):
+            if snapshot(1)["v3:hot.test./1"] > old:
+                break
+            time.sleep(0.2)
+        else:
+            raise AssertionError("no prefetch")
+        assert (
+            b"meshdns_prefetch_total 1"
+            in urlopen("http://127.0.0.1:57001/metrics").read()
+        )
         print("PASS")
     finally:
         for p in procs:

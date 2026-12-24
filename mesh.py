@@ -9,7 +9,7 @@ env = os.environ.get
 secret = env("MESH_KEY", "").encode()
 if len(secret) < 32:
     raise SystemExit("Set MESH_KEY (32+ characters)")
-port = int(env("DNS_PORT", "53053"))
+port = int(env("DNS_PORT", "53056"))
 peer_port = int(env("PEER_PORT", "53054"))
 peers = env("PEERS", "").replace(",", " ").split()
 upstream = env("DOH", "https://cloudflare-dns.com/dns-query")
@@ -30,7 +30,25 @@ SELECT k,expires,wire FROM (SELECT ? AS k, ? AS expires, ? AS wire) AS incoming
 WHERE NOT EXISTS (SELECT 1 FROM records old WHERE old.k=incoming.k AND old.expires>=incoming.expires)"""
 
 pool = ThreadPoolExecutor(16)
-types = {"A", "AAAA", "MX", "TXT", "CNAME", "NS", "SRV", "PTR", "CAA", "SOA"}
+types = {
+    "A",
+    "AAAA",
+    "MX",
+    "TXT",
+    "CNAME",
+    "NS",
+    "SRV",
+    "PTR",
+    "CAA",
+    "SOA",
+    "RRSIG",
+    "DNSKEY",
+    "DS",
+    "NSEC",
+    "NSEC3",
+    "HTTPS",
+    "SVCB",
+}
 
 
 def valid(q):
@@ -65,7 +83,7 @@ def lookup(q, key, grace=0):
 
 
 def cache_key(q):
-    return str(q.q.qname).lower() + "/" + str(q.q.qtype)
+    return "v3:" + str(q.q.qname).lower() + "/" + str(q.q.qtype)
 
 
 def positive(r):
@@ -113,12 +131,10 @@ def fetch(source, wire):
     token = secrets.token_bytes(32)
     with socket.create_connection((host, int(p)), timeout=2) as sock:
         packet = token + wire
-        sock.sendall(frame(packet + mac(b"Q" + packet)))
+        sock.sendall(frame(seal(packet, b"Q3")))
         with sock.makefile("rb") as f:
             data = receive(f)
-        if not hmac.compare_digest(data[-32:], mac(b"R" + token + data[:-32])):
-            raise ValueError("bad peer signature")
-        return data[:-32]
+        return unseal(data, b"R3" + token)
 
 
 def mac(data):
@@ -131,7 +147,7 @@ def frame(data):
 
 def receive(f):
     n = int.from_bytes(f.read(4), "big")
-    if not 32 < n <= MAX_FRAME:
+    if not 27 < n <= MAX_FRAME:
         raise ValueError("bad frame")
     data = f.read(n)
     if len(data) != n:
@@ -139,19 +155,31 @@ def receive(f):
     return data
 
 
-def resolve(q, remote=False):
+def resolve(q, remote=False, refreshing=False):
     if not valid(q):
         return error(q, RCODE.NOTIMP)
     key = cache_key(q)
-    r = lookup(q, key)
+    if not refreshing:
+        inc("queries_total")
+        track(key)
+    r = None if refreshing else lookup(q, key)
+    if r:
+        inc("hits_total")
+        # Unbound absorbs repeat queries. Its own near-expiry prefetch
+        # reaches us as a late hit, even for heavily used names.
+        if not remote and threshold and upstream != "off" and lifetime(r) <= 30:
+            with guard:
+                hot[key] = (threshold, time.monotonic())
     source = "cache"
     if not r:
         # Never forward a peer request to another peer, or export stale data.
-        sources = ([] if remote else neighbors()) + (
+        sources = ([] if remote or refreshing else neighbors()) + (
             [] if upstream == "off" else ["doh"]
         )
         clean = DNSRecord(q=q.q)
         clean.header.rd = 1
+        clean.header.cd = 1
+        clean.add_ar(EDNS0(flags="do", udp_len=4096))
         wire = bytes(clean.pack())
         started = int(time.time())
         jobs = {pool.submit(fetch, s, wire): s for s in sources}
@@ -167,7 +195,7 @@ def resolve(q, remote=False):
                 ):
                     continue
                 ans.ar = []
-                ans.auth = []
+
                 ans.header.ad = ans.header.aa = 0
                 ans.header.ra = 1
                 if ans.header.rcode == RCODE.NXDOMAIN or (
@@ -178,6 +206,7 @@ def resolve(q, remote=False):
                     # Repack only supported records.
                     if any(QTYPE.get(rr.rtype) not in types for rr in ans.rr):
                         continue
+                    ans.auth = []
                     save(key, ans, started)
                     r, source = ans, jobs[job]
                     break
@@ -187,9 +216,10 @@ def resolve(q, remote=False):
             job.cancel()
         if not r and negative:
             r, source = negative, "negative"
-        if not r and not remote and stale:
+        if not r and not remote and not refreshing and stale:
             r, source = lookup(q, key, stale), "stale"
         if not r:
+            inc("failures_total")
             return error(q, RCODE.SERVFAIL)
     r.header.id = q.header.id
     r.questions = q.questions
@@ -203,15 +233,19 @@ class Peer(socketserver.StreamRequestHandler):
 
     def handle(self):
         try:
-            data = receive(self.rfile)
-            if not hmac.compare_digest(data[-32:], mac(b"Q" + data[:-32])):
-                return
-            payload = data[32:-32]
-            if payload.startswith(SYNC) and len(payload) == len(SYNC) + 24:
+            data = unseal(receive(self.rfile), b"Q3")
+            payload = data[32:]
+            if payload == PEX:
+                with guard:
+                    reachable = {h for h, v in state.items() if v.get("ok")}
+                wire = json.dumps(
+                    [h for h in neighbors() if h in reachable or h in peers][:64]
+                ).encode()
+            elif payload.startswith(SYNC) and len(payload) == len(SYNC) + 24:
                 wire = batch(payload[len(SYNC) :])
             else:
                 wire = bytes(resolve(DNSRecord.parse(payload), True).pack())
-            self.wfile.write(frame(wire + mac(b"R" + data[:32] + wire)))
+            self.wfile.write(frame(seal(wire, b"R3" + data[:32])))
         except Exception as exc:
             print("peer error", str(exc), flush=True)
 
@@ -238,15 +272,158 @@ epoch = secrets.token_bytes(16)
 discovered = {}
 peer_lock = threading.Lock()
 wake = threading.Event()
-SYNC = b"MESH-SYNC-2"
-HELLO = b"MESH-HELLO-2"
+SYNC = b"MESH-SYNC-3"
+HELLO = b"MESH-HELLO-3"
 MAX_FRAME = 262144
+
+
+from collections import Counter
+import ipaddress, json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from dnslib import EDNS0
+
+cipher = AESGCM(mac(b"meshDNS-v3-AES"))
+
+
+def seal(data, context):
+    nonce = os.urandom(12)
+    return nonce + cipher.encrypt(nonce, data, context)
+
+
+def unseal(data, context):
+    return cipher.decrypt(data[:12], data[12:], context)
+
+
+PEX = b"MESH-PEERS-3"
+nets = [
+    ipaddress.IPv4Network(x.strip(), strict=False)
+    for x in env("PEER_CIDRS", "").split(",")
+    if x.strip()
+]
+allowed_ports = {int(x) for x in env("PEX_PORTS", str(peer_port)).split(",")}
+stats = Counter(
+    dict.fromkeys(
+        "queries_total hits_total failures_total imported_total sync_errors_total prefetch_total prefetch_errors_total".split(),
+        0,
+    )
+)
+state = {}
+hot = {}
+guard = threading.Lock()
+threshold = int(env("PREFETCH_HITS", "3"))
+
+
+def inc(name, n=1):
+    with guard:
+        stats[name] += n
+
+
+def exchange(host):
+    data = json.loads(fetch(host, PEX))
+    if not isinstance(data, list) or len(data) > 64:
+        raise ValueError("invalid peer list")
+    for item in data:
+        try:
+            ip, p = item.rsplit(":", 1)
+            address = ipaddress.IPv4Address(ip)
+            if (
+                item in peers
+                or item == f"{bind}:{peer_port}"
+                or int(p) not in allowed_ports
+                or not any(address in net for net in nets)
+            ):
+                continue
+        except (ValueError, AttributeError):
+            continue
+        with peer_lock:
+            if len(discovered) < 32 or item in discovered:
+                if item not in discovered:
+                    wake.set()
+                discovered[item] = time.monotonic()
+
+
+def track(key):
+    if threshold <= 0 or upstream == "off":
+        return
+    with guard:
+        now = time.monotonic()
+        hits, last = hot.get(key, (0, 0))
+        if key not in hot and len(hot) >= 2048:
+            hot.pop(next(iter(hot)))
+        hot[key] = ((hits if now - last < 300 else 0) + 1, now)
+
+
+def refresh():
+    while True:
+        time.sleep(2)
+        with guard:
+            keys = [
+                k
+                for k, (n, last) in hot.items()
+                if n >= threshold and time.monotonic() - last < 300
+            ]
+        for key in keys:
+            try:
+                with lock:
+                    row = db.execute(
+                        "SELECT expires,wire FROM records WHERE k=?", (key,)
+                    ).fetchone()
+                if not row:
+                    continue
+                expires, wire = row
+                original = DNSRecord.parse(wire)
+                if (
+                    not 0
+                    < expires - time.time()
+                    <= min(60, max(3, lifetime(original) * 0.2))
+                ):
+                    continue
+                with guard:
+                    hot.pop(key, None)
+                ans = resolve(DNSRecord(q=original.q), refreshing=True)
+                inc("prefetch_total" if positive(ans) else "prefetch_errors_total")
+            except Exception:
+                inc("prefetch_errors_total")
+                log.exception("prefetch failed")
+
+
+class Admin(BaseHTTPRequestHandler):
+    def do_GET(self):
+        hosts = neighbors()
+        with guard:
+            counts = dict(stats)
+            details = [
+                dict(address=h, static=h in peers, **state.get(h, {})) for h in hosts
+            ]
+        with lock:
+            counts["fresh_records"] = db.execute(
+                "SELECT count(*) FROM records WHERE expires>?", (int(time.time()),)
+            ).fetchone()[0]
+        counts["peers"] = len(hosts)
+        if self.path == "/metrics":
+            mime = "text/plain; version=0.0.4"
+            body = "".join(f"meshdns_{k} {v}\n" for k, v in counts.items()).encode()
+        elif self.path in ("/v1/status", "/v1/peers"):
+            mime = "application/json"
+            body = json.dumps(
+                details
+                if self.path.endswith("peers")
+                else dict(version="0.3.0", metrics=counts, peers=details)
+            ).encode()
+        else:
+            return self.send_error(404)
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
 
 def neighbors():
     with peer_lock:
         for host, t in list(discovered.items()):
-            if time.monotonic() - t > 35:
+            if time.monotonic() - t > max(35, interval * 3):
                 del discovered[host]
         return sorted(set(peers).union(discovered))
 
@@ -259,7 +436,7 @@ def announce():
         while True:
             body = HELLO + epoch + struct.pack("!QH", int(time.time()), peer_port)
             try:
-                s.sendto(body + mac(body), (broadcast, udp_port))
+                s.sendto(seal(body, b"hello"), (broadcast, udp_port))
             except OSError as exc:
                 log.warning("announce: %s", exc)
             time.sleep(1 if first else 10)
@@ -269,11 +446,13 @@ def announce():
 def listen(s):
     while True:
         packet, addr = s.recvfrom(1024)
-        body = packet[:-32]
+        try:
+            body = unseal(packet, b"hello")
+        except Exception:
+            continue
         if (
             len(body) != len(HELLO) + 26
             or not body.startswith(HELLO)
-            or not hmac.compare_digest(packet[-32:], mac(body))
             or body[len(HELLO) : -10] == epoch
         ):
             continue
@@ -297,7 +476,7 @@ def batch(request):
         after = 0
     with lock:
         rows = db.execute(
-            "SELECT seq,expires,wire FROM records WHERE seq>? AND expires>? ORDER BY seq LIMIT 64",
+            "SELECT seq,expires,wire FROM records WHERE seq>? AND expires>? AND k LIKE 'v3:%' ORDER BY seq LIMIT 64",
             (after, int(time.time())),
         ).fetchall()
     data = bytearray()
@@ -348,6 +527,10 @@ def synchronize():
         targets = neighbors()
         cursors = {p: c for p, c in cursors.items() if p in targets}
         # Round-robin pages keep a large bootstrap from starving other peers.
+        with guard:
+            for h in list(state):
+                if h not in targets:
+                    del state[h]
         pending = targets
         for _ in range(512):
             again = []
@@ -358,6 +541,16 @@ def synchronize():
                     if len(page) < 24:
                         raise ValueError("short page")
                     count = import_page(page[24:])
+                    inc("imported_total", count)
+                    with guard:
+                        state[host] = dict(
+                            last_success=int(time.time()),
+                            cursor=int.from_bytes(page[16:24], "big"),
+                            syncing=len(page) > 24,
+                            ok=True,
+                        )
+                    if len(page) == 24 and nets:
+                        exchange(host)
                     cursors[host] = page[:24]
                     if len(page) > 24:
                         again.append(host)
@@ -365,6 +558,9 @@ def synchronize():
                         print("sync", host, "imported", count, flush=True)
                         initialized.add(host)
                 except Exception as exc:
+                    inc("sync_errors_total")
+                    with guard:
+                        state.setdefault(host, {}).update(ok=False, syncing=False)
                     log.warning("sync %s: %s", host, exc)
             if not again:
                 break
@@ -373,6 +569,9 @@ def synchronize():
 
 
 def start_mesh():
+    api = ThreadingHTTPServer(("127.0.0.1", int(env("API_PORT", "53057"))), Admin)
+    threading.Thread(target=api.serve_forever, daemon=True).start()
+    threading.Thread(target=refresh, daemon=True).start()
     if broadcast:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
