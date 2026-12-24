@@ -24,3 +24,5 @@ simulate.py uses a fixed random seed, 1,000 candidate peers and 500 names. Each 
 ## Before broad deployment
 
 Test a real partition and recovery on the intended LAN/VPN. Compare answers by region, record omitted names, verify DNSSEC after TTL expiry and exercise certificate rotation. No public-network security claims or externally audited performance guarantees are made.
+
+The initial [1.0 CI test job](https://github.com/vvbelousov/meshDNS/actions/runs/51688634761/job/159781327175) passed on an Ubuntu runner with Docker, including Redis over a Unix socket and unmodified interface enumeration. The warm local backend sample there measured 2,343 queries/s, p95 1.99 ms. Registry publication is a separate operation.

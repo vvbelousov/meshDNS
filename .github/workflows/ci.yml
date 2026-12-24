@@ -64,41 +64,9 @@ jobs:
           name: image
       - name: Publish tested image
         env:
+          VERSIONED: ${{ startsWith(github.event.head_commit.message, 'Release meshDNS 1.0.0') || inputs.release }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker load -i mesh.tar.gz
-          image=ghcr.io/${GITHUB_REPOSITORY,,}
-          for label in "sha-$GITHUB_SHA" latest; do
-            docker tag mesh-dns:local "$image:$label"
-            docker push "$image:$label"
-          done
-  release:
-    needs: publish
-    if: startsWith(github.event.head_commit.message, 'Release meshDNS 1.0.0') || inputs.release
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      packages: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: image
-      - name: Tag tested image and publish GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          grep -Fx 'VERSION = "1.0.0"' mesh.py
-          if gh release view v1.0.0 >/dev/null 2>&1; then exit 0; fi
-          test -z "$(git ls-remote --tags https://github.com/${GITHUB_REPOSITORY}.git refs/tags/v1.0.0)"
-          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker load -i mesh.tar.gz
-          image=ghcr.io/${GITHUB_REPOSITORY,,}:1.0.0
-          docker tag mesh-dns:local "$image"
-          docker push "$image"
           mv mesh.tar.gz meshDNS-1.0.0-linux-amd64.tar.gz
           sha256sum meshDNS-1.0.0-linux-amd64.tar.gz > SHA256SUMS
           gh release create v1.0.0 --target "$GITHUB_SHA" --title 'meshDNS 1.0.0' --notes-file CHANGELOG.md meshDNS-1.0.0-linux-amd64.tar.gz SHA256SUMS
